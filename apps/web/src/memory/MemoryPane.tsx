@@ -128,21 +128,28 @@ export function MemoryPane({ path = "/" }: { path?: string }) {
     return () => clearInterval(timer);
   }, [busy, run]);
 
+  const isWindows = typeof navigator !== "undefined" && /\bWindows\b/iu.test(navigator.userAgent);
   if (!bridge) return <MemoryStatus title="Memory is available in the T3.1 Code desktop app" />;
   switch (state._tag) {
     case "unsupported":
-      return <MemoryStatus title="Memory requires Linux or macOS" />;
+      return <MemoryStatus title="Memory requires Linux, macOS, or Windows" />;
     case "checking":
       return <MemoryStatus title="Checking RivetHub…" />;
     case "not-installed":
       return (
         <MemoryStatus
           title="Install RivetHub"
-          description="Run the official installer to set up Memory on this computer."
+          description={
+            isWindows
+              ? "Download and start RivetHub Memory on this computer."
+              : "Run the official installer to set up Memory on this computer."
+          }
         >
-          <code className="block select-all wrap-anywhere rounded-md bg-muted p-2 text-xs">
-            {MEMORY_INSTALL_COMMAND}
-          </code>
+          {isWindows ? null : (
+            <code className="block select-all wrap-anywhere rounded-md bg-muted p-2 text-xs">
+              {MEMORY_INSTALL_COMMAND}
+            </code>
+          )}
           <Button onClick={() => void run("install")}>Install RivetHub</Button>
         </MemoryStatus>
       );

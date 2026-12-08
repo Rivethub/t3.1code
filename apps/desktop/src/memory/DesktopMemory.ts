@@ -5,7 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { nativeTheme, session, shell } from "electron";
+import { nativeTheme, net, session, shell } from "electron";
 import {
   loopbackHttpUrl,
   MEMORY_INSTALL_COMMAND,
@@ -15,24 +15,42 @@ import {
 
 import { MEMORY_APPEARANCE_CHANNEL, MEMORY_APPEARANCE_CHANGED_CHANNEL } from "../ipc/channels.ts";
 import { createMemoryNode } from "./Node.ts";
+import {
+  downloadHttpsWithElectronRequest,
+  installWindowsRh,
+  isWindowsInstallRollbackError,
+  joinWindowsPath,
+  loginWithWindowsWebRecovery,
+  splitWindowsPath,
+} from "./WindowsInstall.ts";
 
 export function makeDesktopMemory(platform: string, home: string, env: NodeJS.ProcessEnv) {
   const execute = NodeUtil.promisify(NodeChildProcess.execFile);
-  const paths = [
-    ...(env.PATH ?? "").split(NodePath.delimiter),
-    NodePath.join(home, ".local", "bin"),
-  ].filter(NodePath.isAbsolute);
-  const childEnv = { ...env, PATH: paths.join(NodePath.delimiter) };
-  const run = async (binary: string, args: string[], timeout = 10_000) =>
-    (await execute(binary, args, { env: childEnv, timeout, maxBuffer: 128 * 1024 })).stdout;
+  const isWindows = platform === "win32";
+  const pathApi = isWindows ? NodePath.win32 : NodePath.posix;
+  const pathDelimiter = isWindows ? ";" : NodePath.delimiter;
+  const rawPath = env.PATH ?? (isWindows ? env.Path : undefined) ?? "";
+  const extraDirs = [
+    ...(isWindows && env.LOCALAPPDATA ? [pathApi.join(env.LOCALAPPDATA, "rivethub", "bin")] : []),
+    pathApi.join(home, ".local", "bin"),
+  ];
+  const rawEntries = isWindows ? splitWindowsPath(rawPath) : rawPath.split(pathDelimiter);
+  const paths = [...rawEntries, ...extraDirs].filter((entry) => pathApi.isAbsolute(entry));
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  const pathKey = isWindows && env.PATH === undefined && env.Path !== undefined ? "Path" : "PATH";
+  childEnv[pathKey] = isWindows ? joinWindowsPath(paths) : paths.join(pathDelimiter);
+  const run = async (binary: string, args: readonly string[], timeout = 10_000) =>
+    (await execute(binary, [...args], { env: childEnv, timeout, maxBuffer: 128 * 1024 })).stdout;
 
   return createMemoryNode({
-    supported: platform === "linux" || platform === "darwin",
+    supported: platform === "linux" || platform === "darwin" || isWindows,
     async find() {
-      for (const path of paths) {
-        const binary = NodePath.join(path, "rh");
+      const binaryName = isWindows ? "rh.exe" : "rh";
+      const accessMode = isWindows ? NodeFS.constants.F_OK : NodeFS.constants.X_OK;
+      for (const dir of paths) {
+        const binary = pathApi.join(dir, binaryName);
         try {
-          await NodeFSP.access(binary, NodeFS.constants.X_OK);
+          await NodeFSP.access(binary, accessMode);
           if ((await NodeFSP.stat(binary)).isFile()) return binary;
         } catch {}
       }
@@ -45,16 +63,19 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
         return "running";
       throw new Error("RivetHub health could not be determined. Run rh status for details.");
     },
-    login: (rh) =>
-      run(rh, ["open", "--no-browser"]).catch(() => {
-        throw new Error(
-          "RivetHub could not create a sign-in link. Run rh status and check local authentication.",
-        );
-      }),
+    login: (rh, options) =>
+      isWindows && options?.recoverWebApp
+        ? loginWithWindowsWebRecovery(rh, run)
+        : run(rh, ["open", "--no-browser"]).catch((error) => {
+            throw new Error(
+              "RivetHub could not create a sign-in link. Run rh status and check local authentication.",
+              { cause: error },
+            );
+          }),
     async probe(origin) {
       const url = new URL(origin);
-      const certificateFile = NodePath.join(
-        env.RIVETHUB_HOME || NodePath.join(home, ".rivethub"),
+      const certificateFile = pathApi.join(
+        env.RIVETHUB_HOME || pathApi.join(home, ".rivethub"),
         "tls",
         "holder.cert.pem",
       );
@@ -107,8 +128,33 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
         );
       }
     },
-    install: (write) =>
-      new Promise((resolve, reject) => {
+    install: (write) => {
+      if (isWindows) {
+        return installWindowsRh({
+          home,
+          env: childEnv,
+          write: (line) => write(redactInstallerLine(line)),
+          downloadBytesFn: (url, maxBytes, headers) =>
+            downloadHttpsWithElectronRequest(
+              (options) => net.request(options),
+              url,
+              maxBytes,
+              headers,
+            ),
+          execFileFn: execute,
+        })
+          .then(() => undefined)
+          .catch((error) => {
+            if (isWindowsInstallRollbackError(error)) {
+              throw error;
+            }
+            throw new Error(
+              "The RivetHub installer failed. Check your network connection or install rh.exe manually.",
+              { cause: error },
+            );
+          });
+      }
+      return new Promise((resolve, reject) => {
         const child = NodeChildProcess.spawn(
           "bash",
           ["-o", "pipefail", "-c", MEMORY_INSTALL_COMMAND],
@@ -140,7 +186,8 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
           if (code === 0) resolve();
           else fail();
         });
-      }),
+      });
+    },
     async start(rh) {
       const service =
         platform === "linux" &&

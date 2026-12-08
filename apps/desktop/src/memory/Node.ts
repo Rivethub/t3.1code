@@ -19,7 +19,7 @@ interface NodeOperations {
   supported: boolean;
   find: () => Promise<string | null>;
   status: (rh: string) => Promise<"running" | "stopped">;
-  login: (rh: string) => Promise<string>;
+  login: (rh: string, options?: { recoverWebApp?: boolean }) => Promise<string>;
   probe: (origin: string) => Promise<number>;
   install: (write: (output: string) => void) => Promise<void>;
   start: (rh: string) => Promise<void>;
@@ -44,7 +44,7 @@ export function createMemoryNode(ops: NodeOperations) {
     const rh = await ops.find();
     if (!rh) return { _tag: "not-installed" };
     if ((await ops.status(rh)) === "stopped") return { _tag: "not-running" };
-    const login = parseLoginUrl(await ops.login(rh));
+    const login = parseLoginUrl(await ops.login(rh, { recoverWebApp: true }));
     if (!login)
       throw new Error(
         "RivetHub did not return a local sign-in URL. Run rh status to diagnose the node.",
