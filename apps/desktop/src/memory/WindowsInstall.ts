@@ -12,7 +12,7 @@ const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 const MAX_SUMS_BYTES = 64 * 1024;
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
-const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const DOWNLOAD_TIMEOUT_MS = 300_000;
 const REQUIRED_BINARIES = ["rivethub-migrate.exe", "rh.exe"] as const;
 
 interface GithubAsset {
@@ -23,6 +23,7 @@ interface GithubAsset {
 interface GithubRelease {
   tag_name: string;
   draft?: boolean;
+  prerelease?: boolean;
   assets?: GithubAsset[];
 }
 
@@ -36,10 +37,14 @@ export interface WindowsReleaseAssets {
 export type ExecFileFn = (
   file: string,
   args: readonly string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number },
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeout?: number;
+    maxBuffer?: number;
+    windowsHide?: boolean;
+  },
 ) => Promise<{ stdout: string; stderr: string }>;
-
-export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
 export type DownloadBytesFn = (
   url: string,
@@ -52,6 +57,7 @@ export interface ElectronClientRequestResponse {
   headers: Record<string, string | string[] | undefined>;
   on(event: "data", listener: (chunk: Buffer) => void): unknown;
   on(event: "end", listener: () => void): unknown;
+  on(event: "aborted", listener: () => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
 }
 
@@ -99,8 +105,7 @@ export interface InstallWindowsRhOptions {
   home: string;
   env: NodeJS.ProcessEnv;
   write: (line: string) => void;
-  fetchFn?: FetchFn;
-  downloadBytesFn?: DownloadBytesFn;
+  downloadBytesFn: DownloadBytesFn;
   execFileFn?: ExecFileFn;
   renameFn?: typeof NodeFSP.rename;
   installDir?: string;
@@ -133,6 +138,37 @@ export function splitWindowsPath(rawPath: string): string[] {
 
 export function joinWindowsPath(entries: readonly string[]): string {
   return entries.map((entry) => (entry.includes(";") ? `"${entry}"` : entry)).join(";");
+}
+
+export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const target = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === target) {
+      const value = env[key];
+      if (value !== undefined) return value;
+    }
+  }
+  return env[name];
+}
+
+export function resolveWindowsHome(home: string, env: NodeJS.ProcessEnv): string {
+  const fromHome = getEnvCaseInsensitive(env, "HOME");
+  if (fromHome) return fromHome;
+  const fromProfile = getEnvCaseInsensitive(env, "USERPROFILE");
+  if (fromProfile) return fromProfile;
+  const drive = getEnvCaseInsensitive(env, "HOMEDRIVE");
+  const homePath = getEnvCaseInsensitive(env, "HOMEPATH");
+  if (drive && homePath) return `${drive}${homePath}`;
+  return home;
+}
+
+export function setWindowsPathEnv(env: NodeJS.ProcessEnv, paths: readonly string[]): void {
+  const matchingKeys = Object.keys(env).filter((key) => key.toLowerCase() === "path");
+  const primaryKey = matchingKeys[0] ?? "PATH";
+  for (const key of matchingKeys) {
+    if (key !== primaryKey) delete env[key];
+  }
+  env[primaryKey] = joinWindowsPath(paths);
 }
 
 function formatError(error: unknown): string {
@@ -172,6 +208,12 @@ export async function loginWithWindowsWebRecovery(
   try {
     return await run(rh, ["open", "--no-browser"]);
   } catch (retryError) {
+    if (isNoWebAppError(retryError)) {
+      throw new Error(
+        "The RivetHub web app is not installed and no compatible bundle could be downloaded. Run rh update --web-only for details.",
+        { cause: retryError },
+      );
+    }
     throw new Error(
       "RivetHub could not create a sign-in link. Run rh status and check local authentication.",
       { cause: retryError },
@@ -180,15 +222,18 @@ export async function loginWithWindowsWebRecovery(
 }
 
 export function windowsTarExecutable(env: NodeJS.ProcessEnv): string {
-  const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? "C:\\Windows";
+  const root =
+    getEnvCaseInsensitive(env, "SystemRoot") ||
+    getEnvCaseInsensitive(env, "windir") ||
+    "C:\\Windows";
   return NodePath.win32.join(root, "System32", "tar.exe");
 }
 
-export function selectWindowsRelease(releases: readonly GithubRelease[]): WindowsReleaseAssets {
+function findWindowsRelease(releases: readonly GithubRelease[]): WindowsReleaseAssets | null {
   for (const release of releases) {
-    if (release.draft) continue;
+    if (release.draft || release.prerelease) continue;
     const version = release.tag_name.replace(/^v/u, "");
-    if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(version)) continue;
+    if (!/^\d+\.\d+\.\d+$/u.test(version)) continue;
     const assetName = `rh-${version}-${WINDOWS_TARGET}.tar.gz`;
     const assets = release.assets ?? [];
     const archives = assets.filter((asset) => asset.name === assetName);
@@ -202,6 +247,12 @@ export function selectWindowsRelease(releases: readonly GithubRelease[]): Window
       };
     }
   }
+  return null;
+}
+
+export function selectWindowsRelease(releases: readonly GithubRelease[]): WindowsReleaseAssets {
+  const selected = findWindowsRelease(releases);
+  if (selected) return selected;
   throw new Error(`No published ${REPO} release includes ${WINDOWS_TARGET}.`);
 }
 
@@ -232,73 +283,6 @@ export function verifyArchiveSha256(
   return actual;
 }
 
-export async function downloadHttpsBytes(
-  initialUrl: string,
-  maxBytes: number,
-  fetchFn: FetchFn = fetch,
-  headers?: Record<string, string>,
-): Promise<Uint8Array> {
-  let url = initialUrl;
-  let response: Response | undefined;
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const parsed = URL.parse(url);
-    if (!parsed || parsed.protocol !== "https:") {
-      throw new Error(`Refusing non-HTTPS download URL: ${url}`);
-    }
-    response = await fetchFn(url, {
-      redirect: "manual",
-      headers: { "user-agent": "t3code-memory-installer", ...headers },
-      signal: AbortSignal.timeout(120_000),
-    });
-    const location = response.headers.get("location");
-    if (!REDIRECTS.has(response.status) || location === null) break;
-    await response.body?.cancel().catch(() => {});
-    if (hop === MAX_REDIRECTS) {
-      throw new Error(`Too many redirects downloading ${initialUrl}`);
-    }
-    url = new URL(location, url).href;
-  }
-  if (!response || !response.ok) {
-    throw new Error(`Download failed (${response?.status ?? "no response"}) for ${url}`);
-  }
-  const declared = Number(response.headers.get("content-length") ?? "0");
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`Response for ${url} exceeds the ${maxBytes}-byte limit.`);
-  }
-  if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > maxBytes) {
-      throw new Error(`Response for ${url} exceeds the ${maxBytes}-byte limit.`);
-    }
-    return bytes;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Response for ${url} exceeds the ${maxBytes}-byte limit.`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
-}
-
 export function downloadHttpsWithElectronRequest(
   requestFn: ElectronRequestFn,
   initialUrl: string,
@@ -314,7 +298,7 @@ export function downloadHttpsWithElectronRequest(
     let hops = 0;
     let currentUrl = initialUrl;
     const req = requestFn({ method: "GET", url: initialUrl, redirect: "manual" });
-    const timeoutSignal = AbortSignal.timeout(120_000);
+    const timeoutSignal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
     const onTimeout = () => {
       fail(new Error(`Timed out downloading ${currentUrl}`));
     };
@@ -380,15 +364,7 @@ export function downloadHttpsWithElectronRequest(
       }
       const chunks: Uint8Array[] = [];
       let total = 0;
-      response.on("data", (chunk) => {
-        if (settled) return;
-        total += chunk.byteLength;
-        if (total > maxBytes) {
-          fail(new Error(`Response for ${currentUrl} exceeds the ${maxBytes}-byte limit.`));
-          return;
-        }
-        chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-      });
+      // Electron IncomingMessage requires 'end' (and terminal handlers) before attaching 'data'.
       response.on("end", () => {
         if (settled) return;
         const combined = new Uint8Array(total);
@@ -399,7 +375,19 @@ export function downloadHttpsWithElectronRequest(
         }
         succeed(combined);
       });
+      response.on("aborted", () => {
+        fail(new Error(`Download aborted for ${currentUrl}`));
+      });
       response.on("error", (error) => fail(error));
+      response.on("data", (chunk) => {
+        if (settled) return;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          fail(new Error(`Response for ${currentUrl} exceeds the ${maxBytes}-byte limit.`));
+          return;
+        }
+        chunks.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      });
     });
 
     req.on("error", (error) => fail(error));
@@ -411,31 +399,28 @@ async function fetchLatestWindowsRelease(
   downloadBytes: DownloadBytesFn,
 ): Promise<WindowsReleaseAssets> {
   const headers = { accept: "application/vnd.github+json" };
-  try {
-    const latestBytes = await downloadBytes(
-      `https://api.github.com/repos/${REPO}/releases/latest`,
-      MAX_METADATA_BYTES,
-      headers,
-    );
-    const latest = JSON.parse(new TextDecoder().decode(latestBytes)) as GithubRelease;
-    return selectWindowsRelease([latest]);
-  } catch {
-    const listBytes = await downloadBytes(
-      `https://api.github.com/repos/${REPO}/releases?per_page=20`,
-      MAX_METADATA_BYTES,
-      headers,
-    );
-    const releases = JSON.parse(new TextDecoder().decode(listBytes)) as GithubRelease[];
-    return selectWindowsRelease(releases);
-  }
+  const latestBytes = await downloadBytes(
+    `https://api.github.com/repos/${REPO}/releases/latest`,
+    MAX_METADATA_BYTES,
+    headers,
+  );
+  const latest = JSON.parse(new TextDecoder().decode(latestBytes)) as GithubRelease;
+  const fromLatest = findWindowsRelease([latest]);
+  if (fromLatest) return fromLatest;
+  const listBytes = await downloadBytes(
+    `https://api.github.com/repos/${REPO}/releases?per_page=20`,
+    MAX_METADATA_BYTES,
+    headers,
+  );
+  const releases = JSON.parse(new TextDecoder().decode(listBytes)) as GithubRelease[];
+  return selectWindowsRelease(releases);
 }
 
 export async function installWindowsRh({
   home,
   env,
   write,
-  fetchFn = fetch,
-  downloadBytesFn = (url, maxBytes, headers) => downloadHttpsBytes(url, maxBytes, fetchFn, headers),
+  downloadBytesFn,
   execFileFn = NodeUtil.promisify(NodeChildProcess.execFile),
   renameFn = NodeFSP.rename,
   installDir,
@@ -468,6 +453,7 @@ export async function installWindowsRh({
         env,
         timeout: 60_000,
         maxBuffer: 1024 * 1024,
+        windowsHide: true,
       },
     );
     await NodeFSP.mkdir(targetDir, { recursive: true });
@@ -541,6 +527,7 @@ export async function installWindowsRh({
     env,
     timeout: 45_000,
     maxBuffer: 256 * 1024,
+    windowsHide: true,
   });
   if (started.stdout) write(started.stdout);
   write("Installing the RivetHub web app...\n");
@@ -548,6 +535,7 @@ export async function installWindowsRh({
     env,
     timeout: 120_000,
     maxBuffer: 256 * 1024,
+    windowsHide: true,
   });
   if (web.stdout) write(web.stdout);
   return rhPath;

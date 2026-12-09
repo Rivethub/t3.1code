@@ -27,16 +27,20 @@ function localEnvironment() {
     .find((id) => id === local);
 }
 
+function isWithinProjectRoot(directory: string, root: string): boolean {
+  if (directory === root) return true;
+  const separator = root.includes("\\") ? "\\" : "/";
+  const prefix = root.endsWith(separator) ? root : root + separator;
+  return directory.startsWith(prefix);
+}
+
 function matchingProject(environmentId: EnvironmentId, cwd: MemoryOpenSessionRequest["cwd"]) {
   if (!cwd) return undefined;
   const directory = normalizeProjectPathForComparison(cwd);
   return readProjects()
     .filter((project) => project.environmentId === environmentId && !project.archivedAt)
     .map((project) => ({ project, root: normalizeProjectPathForComparison(project.workspaceRoot) }))
-    .filter(
-      ({ root }) =>
-        directory === root || directory.startsWith(root.endsWith("/") ? root : root + "/"),
-    )
+    .filter(({ root }) => isWithinProjectRoot(directory, root))
     .sort((left, right) => right.root.length - left.root.length)[0]?.project;
 }
 

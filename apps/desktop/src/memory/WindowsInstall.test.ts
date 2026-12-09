@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { createMemoryNode } from "./Node.ts";
 import {
-  downloadHttpsBytes,
+  type DownloadBytesFn,
   downloadHttpsWithElectronRequest,
   type ElectronClientRequest,
   type ElectronClientRequestResponse,
@@ -18,8 +18,10 @@ import {
   isWindowsInstallRollbackError,
   joinWindowsPath,
   loginWithWindowsWebRecovery,
+  resolveWindowsHome,
   RH_EXIT_NO_WEB_APP,
   selectWindowsRelease,
+  setWindowsPathEnv,
   splitWindowsPath,
   verifyArchiveSha256,
   windowsTarExecutable,
@@ -34,23 +36,88 @@ afterEach(async () => {
   }
 });
 
+async function makeWindowsReleaseFixture(
+  prefix: string,
+  binaries: { rh: string; migrate: string },
+): Promise<{
+  work: string;
+  installDir: string;
+  assetName: string;
+  downloadBytesFn: DownloadBytesFn;
+}> {
+  const work = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix));
+  tempDirs.push(work);
+  const src = NodePath.join(work, "src");
+  await NodeFSP.mkdir(src, { recursive: true });
+  await NodeFSP.writeFile(NodePath.join(src, "rh.exe"), binaries.rh);
+  await NodeFSP.writeFile(NodePath.join(src, "rivethub-migrate.exe"), binaries.migrate);
+  await NodeFSP.writeFile(NodePath.join(src, "LICENSE"), "Apache-2.0");
+  const assetName = "rh-0.8.20-x86_64-pc-windows-msvc.tar.gz";
+  const archivePath = NodePath.join(work, assetName);
+  await execFileAsync("tar", [
+    "-czf",
+    archivePath,
+    "-C",
+    src,
+    "LICENSE",
+    "rh.exe",
+    "rivethub-migrate.exe",
+  ]);
+  const archiveBytes = await NodeFSP.readFile(archivePath);
+  const hash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
+  const installDir = NodePath.join(work, "home", ".local", "bin");
+  const releasePayload = new TextEncoder().encode(
+    JSON.stringify({
+      tag_name: "v0.8.20",
+      draft: false,
+      prerelease: false,
+      assets: [
+        { name: assetName, browser_download_url: `https://example.test/${assetName}` },
+        { name: "SHA256SUMS", browser_download_url: "https://example.test/SHA256SUMS" },
+      ],
+    }),
+  );
+  const sumsBytes = new TextEncoder().encode(`${hash}  ${assetName}\n`);
+  const downloadBytesFn: DownloadBytesFn = async (url) => {
+    if (url.endsWith("/releases/latest")) return releasePayload;
+    if (url.endsWith("/SHA256SUMS")) return sumsBytes;
+    if (url.endsWith(`/${assetName}`)) return archiveBytes;
+    throw new Error(`Unexpected download URL: ${url}`);
+  };
+  return { work, installDir, assetName, downloadBytesFn };
+}
+
 describe("WindowsInstall", () => {
-  it("selects the first non-draft release containing the Windows x64 archive and SHA256SUMS", () => {
+  it("selects the first stable non-draft release containing the Windows x64 archive and SHA256SUMS", () => {
     const selected = selectWindowsRelease([
       {
-        tag_name: "v0.8.21",
+        tag_name: "v0.8.22",
         draft: true,
+        prerelease: false,
         assets: [
           {
-            name: "rh-0.8.21-x86_64-pc-windows-msvc.tar.gz",
+            name: "rh-0.8.22-x86_64-pc-windows-msvc.tar.gz",
             browser_download_url: "https://example.test/draft.tar.gz",
           },
           { name: "SHA256SUMS", browser_download_url: "https://example.test/draft.sums" },
         ],
       },
       {
+        tag_name: "v0.8.21",
+        draft: false,
+        prerelease: true,
+        assets: [
+          {
+            name: "rh-0.8.21-x86_64-pc-windows-msvc.tar.gz",
+            browser_download_url: "https://example.test/pre.tar.gz",
+          },
+          { name: "SHA256SUMS", browser_download_url: "https://example.test/pre.sums" },
+        ],
+      },
+      {
         tag_name: "v0.8.20",
         draft: false,
+        prerelease: false,
         assets: [
           {
             name: "rh-0.8.20-x86_64-pc-windows-msvc.tar.gz",
@@ -85,72 +152,17 @@ describe("WindowsInstall", () => {
     ).toThrow(/more than once/u);
   });
 
-  it("refuses HTTP downloads and HTTPS-to-HTTP redirects", async () => {
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url === "https://example.test/redirect") {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "http://example.test/downgrade" },
-        });
-      }
-      return new Response("ok", { status: 200 });
-    };
-    await expect(downloadHttpsBytes("http://example.test/file", 1024, fakeFetch)).rejects.toThrow(
-      /non-HTTPS/u,
-    );
-    await expect(
-      downloadHttpsBytes("https://example.test/redirect", 1024, fakeFetch),
-    ).rejects.toThrow(/non-HTTPS/u);
-  });
-
   it("downloads, verifies, unpacks rh.exe and rivethub-migrate.exe, and starts the local node", async () => {
-    const work = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-win-install-"));
-    tempDirs.push(work);
-    const src = NodePath.join(work, "src");
-    await NodeFSP.mkdir(src, { recursive: true });
-    await NodeFSP.writeFile(NodePath.join(src, "rh.exe"), "fake-rh-exe");
-    await NodeFSP.writeFile(NodePath.join(src, "rivethub-migrate.exe"), "fake-migrate-exe");
-    await NodeFSP.writeFile(NodePath.join(src, "LICENSE"), "Apache-2.0");
-    const assetName = "rh-0.8.20-x86_64-pc-windows-msvc.tar.gz";
-    const archivePath = NodePath.join(work, assetName);
-    await execFileAsync("tar", [
-      "-czf",
-      archivePath,
-      "-C",
-      src,
-      "LICENSE",
-      "rh.exe",
-      "rivethub-migrate.exe",
-    ]);
-    const archiveBytes = await NodeFSP.readFile(archivePath);
-    const hash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
-    const installDir = NodePath.join(work, "home", ".local", "bin");
-
-    const releasePayload = {
-      tag_name: "v0.8.20",
-      draft: false,
-      assets: [
-        { name: assetName, browser_download_url: `https://example.test/${assetName}` },
-        { name: "SHA256SUMS", browser_download_url: "https://example.test/SHA256SUMS" },
-      ],
-    };
-
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith("/releases/latest")) {
-        return new Response(JSON.stringify(releasePayload), { status: 200 });
-      }
-      if (url.endsWith("/SHA256SUMS")) {
-        return new Response(`${hash}  ${assetName}\n`, { status: 200 });
-      }
-      if (url.endsWith(`/${assetName}`)) {
-        return new Response(archiveBytes, { status: 200 });
-      }
-      return new Response("not found", { status: 404 });
-    };
-
-    const calls: Array<{ file: string; args: readonly string[]; cwd?: string }> = [];
+    const { work, installDir, assetName, downloadBytesFn } = await makeWindowsReleaseFixture(
+      "t3-win-install-",
+      { rh: "fake-rh-exe", migrate: "fake-migrate-exe" },
+    );
+    const calls: Array<{
+      file: string;
+      args: readonly string[];
+      cwd?: string;
+      windowsHide?: boolean;
+    }> = [];
     const logs: string[] = [];
     const rhPath = await installWindowsRh({
       home: NodePath.join(work, "home"),
@@ -158,9 +170,14 @@ describe("WindowsInstall", () => {
       installDir,
       tarExecutable: "tar",
       write: (line) => logs.push(line),
-      fetchFn: fakeFetch,
+      downloadBytesFn,
       execFileFn: async (file, args, options) => {
-        calls.push({ file, args, ...(options.cwd ? { cwd: options.cwd } : {}) });
+        calls.push({
+          file,
+          args,
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.windowsHide !== undefined ? { windowsHide: options.windowsHide } : {}),
+        });
         if (file === "tar") {
           return execFileAsync(file, [...args], options);
         }
@@ -182,7 +199,8 @@ describe("WindowsInstall", () => {
       "rh.exe",
     ]);
     expect(calls[0]?.cwd).toBeTruthy();
-    expect(calls.slice(1)).toEqual([
+    expect(calls.every((call) => call.windowsHide === true)).toBe(true);
+    expect(calls.slice(1).map(({ file, args }) => ({ file, args }))).toEqual([
       {
         file: NodePath.join(installDir, "rh.exe"),
         args: ["local", "--ensure", "--wait", "30"],
@@ -196,39 +214,13 @@ describe("WindowsInstall", () => {
   });
 
   it("restores the previous rivethub-migrate.exe if publishing rh.exe fails", async () => {
-    const work = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-win-rollback-"));
-    tempDirs.push(work);
-    const src = NodePath.join(work, "src");
-    await NodeFSP.mkdir(src, { recursive: true });
-    await NodeFSP.writeFile(NodePath.join(src, "rh.exe"), "new-rh-exe");
-    await NodeFSP.writeFile(NodePath.join(src, "rivethub-migrate.exe"), "new-migrate-exe");
-    const assetName = "rh-0.8.20-x86_64-pc-windows-msvc.tar.gz";
-    const archivePath = NodePath.join(work, assetName);
-    await execFileAsync("tar", ["-czf", archivePath, "-C", src, "rh.exe", "rivethub-migrate.exe"]);
-    const archiveBytes = await NodeFSP.readFile(archivePath);
-    const hash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
-    const installDir = NodePath.join(work, "home", ".local", "bin");
+    const { work, installDir, downloadBytesFn } = await makeWindowsReleaseFixture(
+      "t3-win-rollback-",
+      { rh: "new-rh-exe", migrate: "new-migrate-exe" },
+    );
     await NodeFSP.mkdir(installDir, { recursive: true });
     await NodeFSP.writeFile(NodePath.join(installDir, "rh.exe"), "old-rh-exe");
     await NodeFSP.writeFile(NodePath.join(installDir, "rivethub-migrate.exe"), "old-migrate-exe");
-
-    const releasePayload = {
-      tag_name: "v0.8.20",
-      draft: false,
-      assets: [
-        { name: assetName, browser_download_url: `https://example.test/${assetName}` },
-        { name: "SHA256SUMS", browser_download_url: "https://example.test/SHA256SUMS" },
-      ],
-    };
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith("/releases/latest"))
-        return new Response(JSON.stringify(releasePayload), { status: 200 });
-      if (url.endsWith("/SHA256SUMS"))
-        return new Response(`${hash}  ${assetName}\n`, { status: 200 });
-      if (url.endsWith(`/${assetName}`)) return new Response(archiveBytes, { status: 200 });
-      return new Response("not found", { status: 404 });
-    };
 
     await expect(
       installWindowsRh({
@@ -237,7 +229,7 @@ describe("WindowsInstall", () => {
         installDir,
         tarExecutable: "tar",
         write: () => {},
-        fetchFn: fakeFetch,
+        downloadBytesFn,
         execFileFn: (file, args, options) => execFileAsync(file, [...args], options),
         renameFn: async (from, to) => {
           if (String(to).endsWith("rh.exe")) {
@@ -255,39 +247,13 @@ describe("WindowsInstall", () => {
   });
 
   it("keeps the previous migrator backup and surfaces rollback failure if restore also fails", async () => {
-    const work = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-win-rollback-fail-"));
-    tempDirs.push(work);
-    const src = NodePath.join(work, "src");
-    await NodeFSP.mkdir(src, { recursive: true });
-    await NodeFSP.writeFile(NodePath.join(src, "rh.exe"), "new-rh-exe");
-    await NodeFSP.writeFile(NodePath.join(src, "rivethub-migrate.exe"), "new-migrate-exe");
-    const assetName = "rh-0.8.20-x86_64-pc-windows-msvc.tar.gz";
-    const archivePath = NodePath.join(work, assetName);
-    await execFileAsync("tar", ["-czf", archivePath, "-C", src, "rh.exe", "rivethub-migrate.exe"]);
-    const archiveBytes = await NodeFSP.readFile(archivePath);
-    const hash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
-    const installDir = NodePath.join(work, "home", ".local", "bin");
+    const { work, installDir, downloadBytesFn } = await makeWindowsReleaseFixture(
+      "t3-win-rollback-fail-",
+      { rh: "new-rh-exe", migrate: "new-migrate-exe" },
+    );
     await NodeFSP.mkdir(installDir, { recursive: true });
     await NodeFSP.writeFile(NodePath.join(installDir, "rh.exe"), "old-rh-exe");
     await NodeFSP.writeFile(NodePath.join(installDir, "rivethub-migrate.exe"), "old-migrate-exe");
-
-    const releasePayload = {
-      tag_name: "v0.8.20",
-      draft: false,
-      assets: [
-        { name: assetName, browser_download_url: `https://example.test/${assetName}` },
-        { name: "SHA256SUMS", browser_download_url: "https://example.test/SHA256SUMS" },
-      ],
-    };
-    const fakeFetch: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith("/releases/latest"))
-        return new Response(JSON.stringify(releasePayload), { status: 200 });
-      if (url.endsWith("/SHA256SUMS"))
-        return new Response(`${hash}  ${assetName}\n`, { status: 200 });
-      if (url.endsWith(`/${assetName}`)) return new Response(archiveBytes, { status: 200 });
-      return new Response("not found", { status: 404 });
-    };
 
     const thrown = await installWindowsRh({
       home: NodePath.join(work, "home"),
@@ -295,7 +261,7 @@ describe("WindowsInstall", () => {
       installDir,
       tarExecutable: "tar",
       write: () => {},
-      fetchFn: fakeFetch,
+      downloadBytesFn,
       execFileFn: (file, args, options) => execFileAsync(file, [...args], options),
       renameFn: async (from, to) => {
         if (String(to).endsWith("rh.exe")) {
@@ -363,9 +329,16 @@ describe("WindowsInstall", () => {
       ["update", "--web-only"],
       ["open", "--no-browser"],
     ]);
+
+    await expect(
+      loginWithWindowsWebRecovery("rh.exe", async (_binary, args) => {
+        if (args[0] === "update") return "Web: No compatible release found.\n";
+        throw Object.assign(new Error("no web app installed"), { code: RH_EXIT_NO_WEB_APP });
+      }),
+    ).rejects.toThrow(/web app is not installed/u);
   });
 
-  it("parses and re-quotes Windows PATH entries and resolves System32 tar.exe", () => {
+  it("parses, re-quotes, and deduplicates Windows PATH and resolves runtime home and tar.exe", () => {
     const parsed = splitWindowsPath(
       `"C:\\Program Files\\RivetHub";C:\\Tools;"D:\\Apps;v2\\bin";relative`,
     );
@@ -378,11 +351,21 @@ describe("WindowsInstall", () => {
     const rebuilt = joinWindowsPath(parsed);
     expect(rebuilt).toBe(`C:\\Program Files\\RivetHub;C:\\Tools;"D:\\Apps;v2\\bin";relative`);
     expect(splitWindowsPath(rebuilt)).toEqual(parsed);
+
+    const env: NodeJS.ProcessEnv = { Path: "C:\\Windows", PATH: "C:\\Stale" };
+    setWindowsPathEnv(env, ["C:\\Tools", "D:\\Apps;v2\\bin"]);
+    expect(Object.keys(env).filter((key) => key.toLowerCase() === "path")).toEqual(["Path"]);
+    expect(env.Path).toBe(`C:\\Tools;"D:\\Apps;v2\\bin"`);
+
+    expect(
+      resolveWindowsHome("C:\\Fallback", { HOME: "C:\\CustomHome", USERPROFILE: "C:\\User" }),
+    ).toBe("C:\\CustomHome");
+    expect(resolveWindowsHome("C:\\Fallback", { USERPROFILE: "C:\\User" })).toBe("C:\\User");
     expect(windowsTarExecutable({ SystemRoot: "D:\\Win" })).toBe("D:\\Win\\System32\\tar.exe");
     expect(windowsTarExecutable({})).toBe("C:\\Windows\\System32\\tar.exe");
   });
 
-  it("follows HTTPS redirects and enforces HTTPS-only and byte limits with Electron net.request", async () => {
+  it("follows HTTPS redirects, registers end before data, and enforces HTTPS-only, abort, and byte limits", async () => {
     const makeFakeRequest = (
       behavior: (
         req: NodeEvents.EventEmitter,
@@ -396,14 +379,22 @@ describe("WindowsInstall", () => {
           setHeader: () => {},
           followRedirect: () => {
             actions.followed += 1;
-            const res = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter &
-              ElectronClientRequestResponse;
-            res.statusCode = 200;
-            res.headers = { "content-length": "5" };
+            const resEmitter = new NodeEvents.EventEmitter();
+            const res: ElectronClientRequestResponse = {
+              statusCode: 200,
+              headers: { "content-length": "5" },
+              on: (event: string, listener: (...args: any[]) => void) => {
+                resEmitter.on(event, listener);
+                // Simulate Electron draining small buffered responses synchronously when 'data' is attached.
+                if (event === "data") {
+                  resEmitter.emit("data", Buffer.from("hello"));
+                  resEmitter.emit("end");
+                }
+                return res;
+              },
+            };
             queueMicrotask(() => {
               emitter.emit("response", res);
-              res.emit("data", Buffer.from("hello"));
-              res.emit("end");
             });
           },
           abort: () => {
@@ -442,6 +433,21 @@ describe("WindowsInstall", () => {
         16,
       ),
     ).rejects.toThrow(/non-HTTPS/u);
+
+    await expect(
+      downloadHttpsWithElectronRequest(
+        makeFakeRequest((emitter) => {
+          const res = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter &
+            ElectronClientRequestResponse;
+          res.statusCode = 200;
+          res.headers = {};
+          emitter.emit("response", res);
+          res.emit("aborted");
+        }),
+        "https://github.com/Rivethub/rivethub-runtime/releases/download/v0.8.20/rh.tar.gz",
+        16,
+      ),
+    ).rejects.toThrow(/aborted/u);
 
     await expect(
       downloadHttpsWithElectronRequest(

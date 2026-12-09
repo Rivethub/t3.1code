@@ -17,10 +17,12 @@ import { MEMORY_APPEARANCE_CHANNEL, MEMORY_APPEARANCE_CHANGED_CHANNEL } from "..
 import { createMemoryNode } from "./Node.ts";
 import {
   downloadHttpsWithElectronRequest,
+  getEnvCaseInsensitive,
   installWindowsRh,
   isWindowsInstallRollbackError,
-  joinWindowsPath,
   loginWithWindowsWebRecovery,
+  resolveWindowsHome,
+  setWindowsPathEnv,
   splitWindowsPath,
 } from "./WindowsInstall.ts";
 
@@ -29,18 +31,29 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
   const isWindows = platform === "win32";
   const pathApi = isWindows ? NodePath.win32 : NodePath.posix;
   const pathDelimiter = isWindows ? ";" : NodePath.delimiter;
-  const rawPath = env.PATH ?? (isWindows ? env.Path : undefined) ?? "";
+  const rawPath = isWindows ? (getEnvCaseInsensitive(env, "PATH") ?? "") : (env.PATH ?? "");
+  const localAppData = isWindows ? getEnvCaseInsensitive(env, "LOCALAPPDATA") : undefined;
   const extraDirs = [
-    ...(isWindows && env.LOCALAPPDATA ? [pathApi.join(env.LOCALAPPDATA, "rivethub", "bin")] : []),
+    ...(localAppData ? [pathApi.join(localAppData, "rivethub", "bin")] : []),
     pathApi.join(home, ".local", "bin"),
   ];
   const rawEntries = isWindows ? splitWindowsPath(rawPath) : rawPath.split(pathDelimiter);
   const paths = [...rawEntries, ...extraDirs].filter((entry) => pathApi.isAbsolute(entry));
   const childEnv: NodeJS.ProcessEnv = { ...env };
-  const pathKey = isWindows && env.PATH === undefined && env.Path !== undefined ? "Path" : "PATH";
-  childEnv[pathKey] = isWindows ? joinWindowsPath(paths) : paths.join(pathDelimiter);
+  if (isWindows) {
+    setWindowsPathEnv(childEnv, paths);
+  } else {
+    childEnv.PATH = paths.join(pathDelimiter);
+  }
   const run = async (binary: string, args: readonly string[], timeout = 10_000) =>
-    (await execute(binary, [...args], { env: childEnv, timeout, maxBuffer: 128 * 1024 })).stdout;
+    (
+      await execute(binary, [...args], {
+        env: childEnv,
+        timeout,
+        maxBuffer: 128 * 1024,
+        windowsHide: true,
+      })
+    ).stdout;
 
   return createMemoryNode({
     supported: platform === "linux" || platform === "darwin" || isWindows,
@@ -74,8 +87,12 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
           }),
     async probe(origin) {
       const url = new URL(origin);
+      const stateHome = isWindows ? resolveWindowsHome(home, env) : home;
+      const rivethubHome = isWindows
+        ? getEnvCaseInsensitive(env, "RIVETHUB_HOME")
+        : env.RIVETHUB_HOME;
       const certificateFile = pathApi.join(
-        env.RIVETHUB_HOME || pathApi.join(home, ".rivethub"),
+        rivethubHome || pathApi.join(stateHome, ".rivethub"),
         "tls",
         "holder.cert.pem",
       );
@@ -213,10 +230,12 @@ export function makeDesktopMemory(platform: string, home: string, env: NodeJS.Pr
 
 function redactInstallerLine(line: string): string {
   return (
-    line.replace(
-      /(?:https?:\/\/\S*#code=|\b(?:token|password|secret)\s*[:=]\s*)\S+/giu,
-      "[redacted]",
-    ) + "\n"
+    line
+      .replace(/\r?\n$/u, "")
+      .replace(
+        /(?:https?:\/\/\S*#code=|\b(?:token|password|secret)\s*[:=]\s*)\S+/giu,
+        "[redacted]",
+      ) + "\n"
   );
 }
 
